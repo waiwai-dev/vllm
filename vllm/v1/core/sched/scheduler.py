@@ -163,6 +163,9 @@ class Scheduler(SchedulerInterface):
         # KV Connector pushes/pull of remote KVs for P/D and offloading.
         self.connector = None
         self.connector_prefix_cache_stats: PrefixCacheStats | None = None
+        self._l2_dedup_inflight = os.environ.get("VLLM_L2_DEDUP_INFLIGHT", "0") == "1"
+        self._inflight_l2_req_hashes: dict[str, list] = {}
+        self._inflight_l2_hash_counts: dict = {}
         self.recompute_kv_load_failures = True
         self.defer_block_free = False
         self.defer_async_loads = False
@@ -1349,6 +1352,16 @@ class Scheduler(SchedulerInterface):
                     take_async_kv = False
                     continue
 
+                if (
+                    load_kv_async
+                    and self._l2_dedup_inflight
+                    and self._has_inflight_l2_overlap(
+                        request, num_new_local_computed_tokens, num_external_computed_tokens
+                    )
+                ):
+                    skip_request(request_queue)
+                    continue
+
                 if load_kv_async:
                     # KVTransfer: loading remote KV, do not allocate for new work.
                     assert num_external_computed_tokens > 0
@@ -1599,6 +1612,9 @@ class Scheduler(SchedulerInterface):
                     # If loading async, allocate memory and put request
                     # into the WAITING_FOR_REMOTE_KV state.
                     request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+                    self._register_inflight_l2_hashes(
+                        request, num_new_local_computed_tokens, num_external_computed_tokens
+                    )
                     # Set num_computed_tokens even though KVs are not yet loaded.
                     # request.num_computed_tokens will not be used anywhere until
                     # the request finished the KV transfer.
@@ -3631,6 +3647,50 @@ class Scheduler(SchedulerInterface):
         request.replay_start = num_hit_tokens - num_replay_tokens
         return num_replay_tokens
 
+    def _ext_l2_hashes(self, request: Request, num_local: int, num_ext: int) -> list:
+        if num_ext <= 0 or not request.block_hashes:
+            return []
+        bs = self.hash_block_size
+        s = num_local // bs
+        e = (num_local + num_ext) // bs
+        return list(request.block_hashes[s:e])
+
+    def _has_inflight_l2_overlap(self, request: Request, num_local: int, num_ext: int) -> bool:
+        counts = self._inflight_l2_hash_counts
+        if not counts:
+            return False
+        bs = self.hash_block_size
+        s = num_local // bs
+        e = (num_local + num_ext) // bs
+        for h in request.block_hashes[s:e]:
+            if counts.get(h, 0) > 0:
+                return True
+        return False
+
+    def _register_inflight_l2_hashes(self, request: Request, num_local: int, num_ext: int) -> None:
+        if not self._l2_dedup_inflight:
+            return
+        hashes = self._ext_l2_hashes(request, num_local, num_ext)
+        if not hashes:
+            return
+        self._release_inflight_l2_hashes(request.request_id)
+        self._inflight_l2_req_hashes[request.request_id] = hashes
+        counts = self._inflight_l2_hash_counts
+        for h in hashes:
+            counts[h] = counts.get(h, 0) + 1
+
+    def _release_inflight_l2_hashes(self, request_id: str) -> None:
+        hashes = self._inflight_l2_req_hashes.pop(request_id, None)
+        if not hashes:
+            return
+        counts = self._inflight_l2_hash_counts
+        for h in hashes:
+            c = counts.get(h, 0) - 1
+            if c <= 0:
+                counts.pop(h, None)
+            else:
+                counts[h] = c
+
     def _update_waiting_for_remote_kv(self, request: Request) -> None:
         """KV Connector: update request state after async recv is finished.
 
@@ -3682,6 +3742,7 @@ class Scheduler(SchedulerInterface):
         elif request.num_computed_tokens == request.num_tokens:
             request.num_computed_tokens = request.num_tokens - 1
         self.finished_recving_kv_req_ids.remove(request.request_id)
+        self._release_inflight_l2_hashes(request.request_id)
 
     def _handle_blocked_waiting_request(self, request: Request) -> bool:
         """Returns True if scheduling of this request should proceed, False if
