@@ -806,10 +806,26 @@ class Scheduler(SchedulerInterface):
         ):
             defer_prefills = True
 
+        # [waiwai patch] Pure-prefill / pure-decode separation: avoid dragging
+        # 32+ decode requests + MTP3 drafts into slow eager mixed prefill steps.
+        import os as _ww_os
+        _ww_pure_prefill = (
+            _ww_os.environ.get("VLLM_PURE_PREFILL_FIRST", "0") == "1"
+            and not defer_prefills
+            and bool(self.waiting)
+            and len(self.running) < self.max_num_active_reqs
+            and not getattr(self, "_ww_skip_pure_prefill_once", False)
+        )
+        if getattr(self, "_ww_skip_pure_prefill_once", False):
+            self._ww_skip_pure_prefill_once = False
+
         # First, schedule the RUNNING requests.
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
+            if _ww_pure_prefill and not request.is_prefill_chunk:
+                req_index += 1
+                continue
             if input_budget <= draft_slots:
                 break
 
@@ -1690,6 +1706,8 @@ class Scheduler(SchedulerInterface):
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
+        if _ww_pure_prefill and total_num_scheduled_tokens == 0 and self.running:
+            self._ww_skip_pure_prefill_once = True
         assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens
         # Count this step before stamping the cadence below, so that
         # last_prefill_step includes the step that carried the prefill.
