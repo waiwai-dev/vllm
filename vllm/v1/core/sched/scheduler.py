@@ -163,7 +163,8 @@ class Scheduler(SchedulerInterface):
         # KV Connector pushes/pull of remote KVs for P/D and offloading.
         self.connector = None
         self.connector_prefix_cache_stats: PrefixCacheStats | None = None
-        self._l2_dedup_inflight = os.environ.get("VLLM_L2_DEDUP_INFLIGHT", "0") == "1"
+        import os as _os
+        self._l2_dedup_inflight = _os.environ.get("VLLM_L2_DEDUP_INFLIGHT", "0") == "1"
         self._inflight_l2_req_hashes: dict[str, list] = {}
         self._inflight_l2_hash_counts: dict = {}
         self.recompute_kv_load_failures = True
